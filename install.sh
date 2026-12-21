@@ -27,7 +27,7 @@ OK="${Green}[OK]${Font}"
 ERROR="${Red}[ERROR]${Font}"
 
 # 变量
-shell_version="1.4.1"
+shell_version="1.4.2"
 github_branch="main"
 xray_conf_dir="/usr/local/etc/xray"
 nginx_conf_dir="/etc/nginx/conf.d"
@@ -37,7 +37,7 @@ xray_error_log="/var/log/xray/error.log"
 cert_dir="/usr/local/etc/xray"
 domain_tmp_dir="/usr/local/etc/xray"
 cert_group="nobody"
-# Xray 官方 systemd 单元默认以 nobody 运行，xray_user_check 会按实际单元文件校正
+# 仅为兜底值：Xray-install 旧版单元以 nobody 运行，2026-10 起改为专用 xray 用户，xray_user_check 会按实际单元文件校正
 xray_user="nobody"
 random_num=$((RANDOM % 12 + 4))
 
@@ -192,10 +192,6 @@ function system_check() {
     apt update
   fi
 
-  if grep -q "nogroup" /etc/group; then
-    cert_group="nogroup"
-  fi
-
   $INS dbus
 
   # 关闭各类防火墙
@@ -245,8 +241,11 @@ function dependency_install() {
   ${INS} unzip
   judge "安装 unzip"
 
-  ${INS} curl
-  judge "安装 curl"
+  # EL9 精简环境预装的 curl-minimal 与 curl 包冲突，dnf install curl 必然失败；已有 curl 命令时无需安装
+  if ! command -v curl >/dev/null 2>&1; then
+    ${INS} curl
+    judge "安装 curl"
+  fi
 
   # 域名解析检测依赖 dig，缺失时 domain_check 会回退到 getent
   if [[ ${os_family} == "rhel" ]]; then
@@ -767,14 +766,40 @@ function xray_install() {
   judge "域名记录"
 }
 
-# 证书权限需与 Xray 实际运行用户一致（官方单元默认 nobody，可被 -u 改写）
+# 证书权限需与 Xray 实际运行用户一致（Xray-install 自 2026-10 起为专用 xray 用户，此前为 nobody）
 function xray_user_check() {
   local unit_user
   unit_user=$(systemctl show -p User --value xray 2>/dev/null)
   [[ -z ${unit_user} ]] && unit_user=$(grep -m1 '^User=' /etc/systemd/system/xray.service 2>/dev/null | cut -d'=' -f2)
   unit_user=$(echo "${unit_user}" | tr -d '[:space:]')
   [[ -n ${unit_user} ]] && xray_user="${unit_user}"
+  if grep -q "nogroup" /etc/group; then
+    cert_group="nogroup"
+  fi
   print_ok "Xray 运行用户识别为 ${xray_user}"
+}
+
+# 证书与日志属主统一对齐 Xray 实际运行用户（Xray 以非 root 用户运行）。
+# 日志若曾被 root 进程抢先创建（v1.4.1 及以前 config_check 以 root 执行 xray run -test），
+# 会是 root:root 0600；Xray-install 版本未变时会跳过安装、不会修正，需在此兜底
+function xray_permission_fix() {
+  [[ -d /ssl ]] && chown -R "${xray_user}":"${cert_group}" /ssl
+  chown "${xray_user}":"${cert_group}" ${cert_dir}/self_signed_cert.pem ${cert_dir}/self_signed_key.pem 2>/dev/null
+  [[ -d /var/log/xray ]] && chown -R "${xray_user}" /var/log/xray
+}
+
+# 存量安装（nobody 运行）经此升级后，单元会被 Xray-install 改为 xray 用户，而 /ssl 证书属主与
+# acme.sh 续期命令中记录的属主仍是 nobody，Xray 将读不到私钥，需随之同步
+function xray_core_update() {
+  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" - install "$@"
+  xray_user_check
+  xray_permission_fix
+
+  domain=$(cat ${domain_tmp_dir}/domain 2>/dev/null)
+  if [[ -n ${domain} && -d "$HOME/.acme.sh/${domain}_ecc" ]]; then
+    install_cert_and_reload || print_error "acme.sh 续期命令更新失败，证书续期后可能需要手动修正 /ssl 属主"
+  fi
+  restart_all
 }
 
 function wgcf_up() {
@@ -859,9 +884,6 @@ function ssl_judge_and_install() {
     ssl_install
     acme
   fi
-
-  # Xray 以非 root 用户运行，证书权限适配（含 /ssl 目录自身）
-  chown -R "${xray_user}":"${cert_group}" /ssl
 }
 
 function generate_certificate() {
@@ -933,8 +955,11 @@ function xray_uninstall() {
 }
 
 # 安装收尾自检：本次修复的 P0（入站 TLS 无证书）之所以能潜伏两年，就是因为缺少这一步
+# 必须以服务的实际运行用户执行：一是让自检覆盖证书 / 配置的读权限；二是 -test 也会创建日志文件，
+# 以 root 执行会留下 root:root 0600 的 access.log / error.log。Xray-install 自 2026-10 起改用专用
+# xray 用户运行且不再预建日志文件，此时服务会因打不开日志而启动失败（Debian 13 等全新安装必现）
 function config_check() {
-  if xray run -test -c ${xray_conf_dir}/config.json; then
+  if runuser -u "${xray_user}" -- xray run -test -c ${xray_conf_dir}/config.json; then
     print_ok "Xray 配置文件校验通过"
   else
     print_error "Xray 配置文件校验失败，请检查上方报错信息"
@@ -952,8 +977,14 @@ function config_check() {
 function restart_all() {
   systemctl restart nginx
   judge "Nginx 启动"
-  systemctl restart xray
-  judge "Xray 启动"
+  # xray.service 为 Type=simple，restart 返回 0 只代表进程已拉起；读不到证书 / 日志时进程会随即退出，
+  # 必须复查运行状态，否则会误报安装成功
+  if ! { systemctl restart xray && sleep 2 && systemctl is-active --quiet xray; }; then
+    journalctl -u xray --no-pager -n 20
+    print_error "Xray 启动 失败，请检查上方日志"
+    exit 1
+  fi
+  print_ok "Xray 启动 完成"
 }
 
 function urlencode() {
@@ -1143,6 +1174,7 @@ function install_xray() {
   configure_web
   generate_certificate
   ssl_judge_and_install
+  xray_permission_fix
   config_check
   restart_all
   basic_information
@@ -1163,6 +1195,7 @@ function install_xray_ws() {
   configure_web
   generate_certificate
   ssl_judge_and_install
+  xray_permission_fix
   config_check
   restart_all
   basic_ws_information
@@ -1262,12 +1295,10 @@ menu() {
     xray_uninstall
     ;;
   34)
-    bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" - install
-    restart_all
+    xray_core_update
     ;;
   35)
-    bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" - install --beta
-    restart_all
+    xray_core_update --beta
     ;;
   36)
     ssl_renew

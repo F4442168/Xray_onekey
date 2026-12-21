@@ -81,6 +81,16 @@ wget -N --no-check-certificate -q -O install.sh "https://raw.githubusercontent.c
 * **WebSocket 传输已被 Xray 标记为弃用。** 自 [Xray-core v26.1.23](https://github.com/XTLS/Xray-core/releases/tag/v26.1.23) 起，使用 ws 传输时启动日志会打印弃用警告（`The feature WebSocket transport (with ALPN http/1.1, etc.) is deprecated, not recommended for using and might be removed.`），未来版本可能移除。该警告在日志文件建立之前输出，因此只能在 `journalctl -u xray` 中看到，不会出现在 `/var/log/xray/error.log`。
 * 本脚本采用 Nginx 前置 + 嵌套 TLS 的结构，存在被针对性阻断的可能。长期建议迁移到 REALITY / XHTTP，见 [wulabing/xray_docker](https://github.com/wulabing/xray_docker)。
 
+### 修复说明（v1.4.2）
+
+> **已中招的用户**：如果安装后提示成功但 Xray 未运行，`journalctl -u xray` 中出现 `open /var/log/xray/access.log: permission denied` 或 `open /ssl/xray.key: permission denied`，请先通过菜单 0 将脚本升级到 v1.4.2，再执行一次菜单 34（即使 Xray-core 已是最新版本也会修正权限并重启）。
+
+* **修复全新安装后 Xray 无法启动（Debian 13 等）**：Xray-install 自 2026-10 起改为以专用的 `xray` 用户运行 Xray（此前为 `nobody`），且不再预先创建日志文件。脚本收尾自检以 root 执行 `xray run -test`，会抢先创建出 `root:root 0600` 的 `access.log` / `error.log`，随后以 `xray` 用户运行的服务因打不开日志直接退出。现改为以服务实际运行用户执行自检，同时让自检覆盖证书与配置的读权限；安装流程中也会统一修正 `/ssl` 与日志目录的属主。
+* **修复升级 Xray-core 后 Xray 读不到证书**：存量安装（`nobody` 运行）通过菜单 34 / 35 升级后，systemd 单元被改为 `xray` 用户，但 `/ssl/xray.key` 及 acme.sh 续期命令中记录的属主仍是 `nobody`。现在升级后会按新的运行用户同步证书与日志属主，并重写 acme.sh 的续期命令，避免下次自动续期又改回旧属主。
+* **启动结果如实反馈**：`xray.service` 为 `Type=simple`，`systemctl restart` 返回成功只代表进程已拉起。原先脚本据此报告「Xray 启动 完成」，即使进程随即退出也会显示安装成功。现在会复查服务运行状态，失败时打印最近的服务日志并退出。
+* **修复 EL9 精简环境安装中断**：Rocky Linux / AlmaLinux / CentOS Stream 9 的容器镜像及部分 LXC 类 VPS 模板预装的是 `curl-minimal`，它与 `curl` 包冲突，`dnf install curl` 必然失败并导致脚本退出。现在已有 `curl` 命令时跳过安装。
+* **Nginx 前置安装方式同步修复（`nginx_forward` 分支 v0.2.3）**：同样修复上述 `curl-minimal` 冲突；删除残留的 `libpcre3` / `libpcre3-dev` 等编译期依赖（Debian 13 已移除 PCRE1，安装时报 `Unable to locate package libpcre3`）；`dig` 改为按发行版安装（原先的 `bind9-dnsutils` 在 CentOS 上不存在，与其他包写在同一行，导致安装第一步即中断）；修复分享链接被截成两行、未配置伪装网页时首页 403、无 IPv6 的机器域名校验误判为匹配。
+
 ### 修复说明（v1.4.1）
 
 * **修复 Debian 13 依赖安装失败**（[#487](https://github.com/wulabing/Xray_onekey/issues/487)）：Debian 13 已移除 `libpcre3-dev`，而脚本仍在一条 `apt install` 里安装它，导致整条命令失败、同行的 `openssl` 等包一并装不上。这批 pcre / zlib / openssl 开发包是早年编译安装 Nginx 时代的遗留，当前 Nginx 走官方源二进制安装，早已用不到，现已全部删除。
